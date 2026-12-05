@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CXX_STANDARD 23)
-project(AutoDeco VERSION 0.4.0)
+project(AutoDeco VERSION 0.5.0)
 file(GLOB SOURCES *.cpp src/*.cpp)
 add_library(${PROJECT_NAME} SHARED ${SOURCES})
 if (NOT DEFINED ENV{GEODE_SDK})
