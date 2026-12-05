@@ -1,75 +1,171 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <random>
+#include <set>
+#include <algorithm>
+#include <cmath>
 using namespace geode::prelude;
 
-// ---------- Стили ----------
-// ID объектов подставь/подтюнь под нужный вид. Это стартовый набор.
-struct DecoRule { int id; float chance; float dx, dy; float scale; };
-struct DecoStyle { const char* name; std::vector<DecoRule> top, bottom; };
+static bool g_popupOpen = false;
 
-static std::vector<DecoStyle> const& styles() {
-    static std::vector<DecoStyle> s = {
-        { "1.3",     // классика: простые шипы/цепи/кусты
-          { {1734, 0.5f, 0, 15, 1.f} },   // сверху
-          { {1735, 0.5f, 0,-15, 1.f} } }, // снизу
-        { "Acheron", // тёмный, острые шипы, красные акценты
-          { {1736, 0.7f, 0, 15, 1.2f}, {1737, 0.3f, 0, 30, 0.8f} },
-          { {1736, 0.7f, 0,-15, 1.2f} } },
-        { "Ад",      // плотный декор, много «огня»
-          { {1738, 0.9f, 0, 15, 1.4f}, {1739, 0.5f, 0, 35, 1.f} },
-          { {1738, 0.9f, 0,-15, 1.4f} } },
+// ---------- Стили ----------
+// Встроенные наборы нужны только как запасной вариант.
+// ID проверены по списку объектов GD: 123-128 кусты, 1734-1736 чёрные шипы-thorns.
+// Нормальный вид задаёт УЗОР: собери образец в редакторе, выдели, нажми Save.
+struct StyleDef { char const* key; char const* name; std::vector<int> ids; float chance; };
+static std::vector<StyleDef> const& styles() {
+    static std::vector<StyleDef> s = {
+        { "13",      "1.3",     {123, 124, 125, 126, 127, 128}, 0.6f },
+        { "acheron", "Acheron", {1735, 1736},                   0.7f },
+        { "hell",    "Hell",    {1734, 1735, 1736},             0.9f },
     };
     return s;
 }
 
-static void decorate(EditorUI* ui, DecoStyle const& st) {
-    auto sel = ui->getSelectedObjects();
-    if (!sel || sel->count() == 0) {
-        FLAlertLayer::create("AutoDeco", "Сначала выдели зону (объекты).", "OK")->show();
-        return;
+// ---------- Работа со строкой объектов ----------
+static std::vector<std::string> splitStr(std::string const& s, char d) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == d) { out.push_back(cur); cur.clear(); }
+        else cur += c;
     }
-    static std::mt19937 rng{std::random_device{}()};
-    std::uniform_real_distribution<float> dist(0.f, 1.f);
-    auto lel = ui->m_editorLayer;
-
-    for (auto obj : CCArrayExt<GameObject*>(sel)) {
-        auto p = obj->getPosition();
-        auto place = [&](DecoRule const& r, float side) {
-            if (dist(rng) > r.chance) return;
-            auto o = lel->createObject(r.id, p + CCPoint{r.dx, r.dy * side / std::abs(side)}, false);
-            if (o) { o->setScale(r.scale); o->m_zOrder = -1; }
-        };
-        for (auto& r : st.top) place(r, 1.f);
-        for (auto& r : st.bottom) place(r, -1.f);
-    }
+    out.push_back(cur);
+    return out;
 }
 
-static bool g_popupOpen = false;
+// Сдвигает все объекты в строке "k,v,k,v;k,v,...;" (ключи 2 и 3 это X и Y)
+static std::string shiftObjects(std::string const& str, float dx, float dy) {
+    std::string result;
+    for (auto& obj : splitStr(str, ';')) {
+        if (obj.empty()) continue;
+        auto parts = splitStr(obj, ',');
+        for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+            if (parts[i] == "2") parts[i + 1] = std::to_string(std::strtof(parts[i + 1].c_str(), nullptr) + dx);
+            else if (parts[i] == "3") parts[i + 1] = std::to_string(std::strtof(parts[i + 1].c_str(), nullptr) + dy);
+        }
+        for (size_t i = 0; i < parts.size(); i++) {
+            if (i) result += ',';
+            result += parts[i];
+        }
+        result += ';';
+    }
+    return result;
+}
 
-// ---------- Меню на F2 (Geode v5/v6: Popup не шаблонный) ----------
+static void alertMsg(char const* msg) {
+    FLAlertLayer::create("AutoDeco", msg, "OK")->show();
+}
+
+// ---------- Save: запомнить выделенное как узор ----------
+static void saveStamp(EditorUI* ui, StyleDef const& st) {
+    auto sel = ui->getSelectedObjects();
+    if (!sel || sel->count() == 0) { alertMsg("Select the sample objects first."); return; }
+
+    std::string joined;
+    float sumX = 0.f, minY = 1e9f, minX = 1e9f, maxX = -1e9f;
+    int n = 0;
+    for (auto obj : CCArrayExt<GameObject*>(sel)) {
+        auto p = obj->getPosition();
+        sumX += p.x; minY = std::min(minY, p.y);
+        minX = std::min(minX, p.x); maxX = std::max(maxX, p.x);
+        std::string s = obj->getSaveString(ui->m_editorLayer);
+        while (!s.empty() && s.back() == ';') s.pop_back();
+        joined += s + ";";
+        n++;
+    }
+    float anchorX = sumX / n;
+    auto norm = shiftObjects(joined, -anchorX, -minY);
+
+    Mod::get()->setSavedValue<std::string>(std::string("stamp-") + st.key, norm);
+    Mod::get()->setSavedValue<float>(std::string("stampw-") + st.key, std::max(30.f, maxX - minX + 30.f));
+    log::info("AutoDeco: saved pattern '{}' ({} objects)", st.key, n);
+    alertMsg("Pattern saved for this style.");
+}
+
+// ---------- Apply: декорировать выделенную зону ----------
+static void applyStyle(EditorUI* ui, StyleDef const& st) {
+    auto sel = ui->getSelectedObjects();
+    if (!sel || sel->count() == 0) { alertMsg("Select the zone (objects) first."); return; }
+    auto lel = ui->m_editorLayer;
+
+    // верхние объекты колонок: над ними нет другого выделенного объекта
+    std::set<std::pair<long, long>> occ;
+    for (auto obj : CCArrayExt<GameObject*>(sel)) {
+        auto p = obj->getPosition();
+        occ.insert({std::lround(p.x), std::lround(p.y)});
+    }
+    std::vector<CCPoint> tops;
+    for (auto obj : CCArrayExt<GameObject*>(sel)) {
+        auto p = obj->getPosition();
+        if (!occ.count({std::lround(p.x), std::lround(p.y) + 30})) tops.push_back(p);
+    }
+    std::sort(tops.begin(), tops.end(), [](CCPoint a, CCPoint b) { return a.x < b.x; });
+
+    auto stamp = Mod::get()->getSavedValue<std::string>(std::string("stamp-") + st.key, "");
+    float width = Mod::get()->getSavedValue<float>(std::string("stampw-") + st.key, 30.f);
+
+    static std::mt19937 rng{std::random_device{}()};
+    std::uniform_real_distribution<float> chance(0.f, 1.f);
+    float lastX = -1e9f;
+    int count = 0;
+
+    for (auto& p : tops) {
+        if (chance(rng) > st.chance) continue;
+        if (!stamp.empty()) {
+            if (p.x < lastX + width) continue;
+            lastX = p.x;
+            lel->createObjectsFromString(shiftObjects(stamp, p.x, p.y + 15.f), true, true);
+        } else {
+            int id = st.ids[rng() % st.ids.size()];
+            lel->createObject(id, CCPoint{p.x, p.y + 25.f}, false);
+        }
+        count++;
+    }
+    log::info("AutoDeco: style '{}' placed {} decorations ({})", st.key, count, stamp.empty() ? "built-in" : "pattern");
+}
+
+// ---------- Меню (F2 или кнопка Deco) ----------
+// Шрифты GD не умеют кириллицу, поэтому весь интерфейс латиницей.
 class DecoPopup : public geode::Popup {
 protected:
     bool init(EditorUI* ui) {
-        if (!Popup::init(200.f, 190.f)) return false;
-        this->setTitle("Автодекор");
+        if (!Popup::init(260.f, 250.f)) return false;
+        this->setTitle("AutoDeco");
 
-        auto menu = CCMenu::create();
-        menu->setLayout(ColumnLayout::create()->setGap(8.f));
+        auto col = CCMenu::create();
+        col->setContentSize({240.f, 170.f});
+        col->setLayout(ColumnLayout::create()->setGap(8.f)->setAxisReverse(true));
+
         int i = 0;
         for (auto& st : styles()) {
-            auto btn = CCMenuItemExt::createSpriteExtra(
-                ButtonSprite::create(st.name),
-                [this, ui, i](auto) {
-                    decorate(ui, styles()[i]);
-                    this->onClose(nullptr);
-                }
-            );
-            menu->addChild(btn);
-            ++i;
+            auto row = CCMenu::create();
+            row->setContentSize({240.f, 40.f});
+            row->setLayout(RowLayout::create()->setGap(10.f));
+
+            auto sa = ButtonSprite::create(st.name);
+            sa->setScale(0.8f);
+            auto apply = CCMenuItemExt::createSpriteExtra(sa, [this, ui, i](auto) {
+                applyStyle(ui, styles()[i]);
+                this->onClose(nullptr);
+            });
+            auto sb = ButtonSprite::create("Save");
+            sb->setScale(0.7f);
+            auto save = CCMenuItemExt::createSpriteExtra(sb, [ui, i](auto) {
+                saveStamp(ui, styles()[i]);
+            });
+            row->addChild(apply);
+            row->addChild(save);
+            row->updateLayout();
+            col->addChild(row);
+            i++;
         }
-        menu->updateLayout();
-        m_mainLayer->addChildAtPosition(menu, Anchor::Center);
+        col->updateLayout();
+        m_mainLayer->addChildAtPosition(col, Anchor::Center, {0.f, 5.f});
+
+        auto hint = CCLabelBMFont::create("Style = apply to selection | Save = remember selection as pattern", "chatFont.fnt");
+        hint->setScale(0.45f);
+        m_mainLayer->addChildAtPosition(hint, Anchor::Bottom, {0.f, 14.f});
         return true;
     }
 public:
@@ -77,11 +173,11 @@ public:
     static DecoPopup* create(EditorUI* ui) {
         auto r = new DecoPopup();
         if (r->init(ui)) { r->autorelease(); return r; }
-        delete r; return nullptr;
+        delete r;
+        return nullptr;
     }
 };
 
-// Открытие меню: кнопка "Deco" в редакторе (работает всегда) + F2 (если хук клавиш сработает).
 static void openDecoMenu(EditorUI* ui) {
     if (g_popupOpen) return;
     g_popupOpen = true;
